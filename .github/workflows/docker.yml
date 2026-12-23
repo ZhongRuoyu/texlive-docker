@@ -28,59 +28,7 @@ env:
   GHCR_REPOSITORY: ghcr.io/zhongruoyu/texlive
 
 jobs:
-  metadata:
-    name: Determine metadata
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    outputs:
-      date: ${{ steps.date.outputs.date }}
-      base-labels: ${{ steps.metadata-base.outputs.labels }}
-      base-tags: ${{ steps.metadata-base.outputs.tags }}
-      full-labels: ${{ steps.metadata-full.outputs.labels }}
-      full-tags: ${{ steps.metadata-full.outputs.tags }}
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Determine date
-        id: date
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" = "schedule" ]]; then
-            date="$(TZ=UTC date "+%Y%m%d")"
-          else
-            timestamp="$(git show --no-patch --format=%at)"
-            date="$(TZ=UTC date --date="@$timestamp" "+%Y%m%dT%H%M%SZ")"
-          fi
-          echo "date=$date" >>"$GITHUB_OUTPUT"
-      - name: Determine metadata for base image
-        id: metadata-base
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: |
-            ${{ env.DOCKERHUB_REPOSITORY }}
-            ${{ env.GHCR_REPOSITORY }}
-          flavor: |
-            latest=true
-          tags: |
-            base
-            base-${{ steps.date.outputs.date }}
-      - name: Determine metadata for full image
-        id: metadata-full
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: |
-            ${{ env.DOCKERHUB_REPOSITORY }}
-            ${{ env.GHCR_REPOSITORY }}
-          flavor: |
-            latest=false
-          tags: |
-            full
-            full-${{ steps.date.outputs.date }}
-
   build:
-    needs: metadata
     strategy:
       fail-fast: false
       matrix:
@@ -136,7 +84,6 @@ jobs:
         with:
           file: Dockerfile.${{ matrix.tag }}
           platforms: linux/${{ matrix.arch }}
-          labels: ${{ needs.metadata.outputs[format('{0}-labels', matrix.tag)] }} # zizmor: ignore[obfuscation]
           outputs: ${{ steps.setup.outputs.outputs }}
       - name: Export digest
         run: |
@@ -153,7 +100,7 @@ jobs:
 
   merge:
     if: github.ref == 'refs/heads/main'
-    needs: [metadata, build]
+    needs: build
     strategy:
       fail-fast: false
       matrix:
@@ -169,6 +116,10 @@ jobs:
       contents: read
       packages: write # for pushing image
     steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Login to Docker Hub
@@ -188,17 +139,37 @@ jobs:
           path: ${{ runner.temp }}/digests
           pattern: digests-${{ matrix.tag }}-*
           merge-multiple: true
+      - name: Determine date
+        id: date
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" = "schedule" ]]; then
+            date="$(TZ=UTC date "+%Y%m%d")"
+          else
+            timestamp="$(git show --no-patch --format=%at)"
+            date="$(TZ=UTC date --date="@$timestamp" "+%Y%m%dT%H%M%SZ")"
+          fi
+          echo "date=$date" >>"$GITHUB_OUTPUT"
+      - name: Determine metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: |
+            ${{ env.DOCKERHUB_REPOSITORY }}
+            ${{ env.GHCR_REPOSITORY }}
+          flavor: latest=true
+          tags: |
+            ${{ matrix.tag }}
+            ${{ matrix.tag }}-${{ steps.date.outputs.date }}
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: index
       - name: Create manifest list and push
         run: |
-          mapfile -t tags <<< "$TAGS"
-          tag_args=()
-          for tag in "${tags[@]}"; do
-            tag_args+=(--tag="$tag")
-          done
+          mapfile -t tags <<< "$DOCKER_METADATA_OUTPUT_TAGS"
+          mapfile -t annotations <<< "$DOCKER_METADATA_OUTPUT_ANNOTATIONS"
           images=(
             "$GHCR_REPOSITORY@sha256:$(cat "$RUNNER_TEMP"/digests/x86_64)"
             "$GHCR_REPOSITORY@sha256:$(cat "$RUNNER_TEMP"/digests/aarch64)"
           )
-          docker buildx imagetools create "${tag_args[@]}" "${images[@]}"
-        env:
-          TAGS: ${{ needs.metadata.outputs[format('{0}-tags', matrix.tag)] }} # zizmor: ignore[obfuscation]
+          docker buildx imagetools create \
+            "${tags[@]/#/--tag=}" \
+            "${annotations[@]/#/--annotation=}" \
+            "${images[@]}"
